@@ -490,6 +490,7 @@ pub struct Socket<'a> {
     /// Address passed to listen(). Listen address is set when listen() is called and
     /// used every time the socket is reset back to the LISTEN state.
     listen_endpoint: IpListenEndpoint,
+    listen_peer: Option<IpEndpoint>,
     /// Current 4-tuple (local and remote endpoints).
     tuple: Option<Tuple>,
     /// The sequence number corresponding to the beginning of the transmit buffer.
@@ -615,6 +616,7 @@ impl<'a> Socket<'a> {
             keep_alive: None,
             hop_limit: None,
             listen_endpoint: IpListenEndpoint::default(),
+            listen_peer: None,
             tuple: None,
             local_seq_no: TcpSeqNumber::default(),
             remote_seq_no: TcpSeqNumber::default(),
@@ -905,6 +907,14 @@ impl<'a> Socket<'a> {
         self.listen_endpoint
     }
 
+    /// Listen for a single pre-admitted client on a shared local endpoint.
+    pub fn listen_from(&mut self, local: IpEndpoint, peer: IpEndpoint) -> Result<(), ListenError> {
+        self.listen(local)?;
+        self.listen_peer = Some(peer);
+        Ok(())
+    }
+
+
     /// Return the local endpoint, or None if not connected.
     #[inline]
     pub fn local_endpoint(&self) -> Option<IpEndpoint> {
@@ -943,6 +953,7 @@ impl<'a> Socket<'a> {
         self.rx_buffer.clear();
         self.rx_fin_received = false;
         self.listen_endpoint = IpListenEndpoint::default();
+        self.listen_peer = None;
         self.tuple = None;
         self.local_seq_no = TcpSeqNumber::default();
         self.remote_seq_no = TcpSeqNumber::default();
@@ -1709,6 +1720,9 @@ impl<'a> Socket<'a> {
                 None => true,
             };
             addr_ok && repr.dst_port != 0 && repr.dst_port == self.listen_endpoint.port
+                && self.listen_peer.map_or(true, |peer| {
+                    peer.addr == ip_repr.src_addr() && peer.port == repr.src_port
+                })
         }
     }
 
