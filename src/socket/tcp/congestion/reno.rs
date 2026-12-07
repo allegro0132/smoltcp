@@ -125,6 +125,13 @@ impl Controller for Reno {
     }
 
     fn set_mss(&mut self, mss: usize) {
+        // RFC 6928. Only enlarge an untouched initial window during
+        // negotiation, never undo a timeout or fast recovery.
+        #[cfg(feature = "tcp-iw10")]
+        if self.cwnd == DEFAULT_MSS * 2 && self.ssthresh == usize::MAX
+            && !self.in_rto_recovery && !self.in_fast_recovery {
+            self.cwnd = (10 * mss).min((2 * mss).max(14600));
+        }
         self.mss = mss;
     }
 
@@ -142,6 +149,20 @@ mod test {
     use super::*;
 
     const MSS: usize = 1024;
+
+    #[cfg(feature = "tcp-iw10")]
+    #[test]
+    fn initial_window_tracks_mss_without_overriding_recovery() {
+        for (mss, expected) in [(536, 5360), (1452, 14520), (9000, 18000)] {
+            let mut r = Reno::new();
+            r.set_mss(mss);
+            assert_eq!(r.window(), expected);
+        }
+        let mut r = Reno::new();
+        r.in_rto_recovery = true;
+        r.set_mss(1452);
+        assert_eq!(r.window(), 2 * DEFAULT_MSS);
+    }
 
     fn ack(reno: &mut Reno, len: usize, now: Instant) {
         reno.on_ack(now, len, reno.window().saturating_sub(MSS), &rtte())
