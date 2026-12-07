@@ -19,6 +19,10 @@ use crate::wire::{
 };
 
 mod congestion;
+#[cfg(feature = "tcp-owned-tx")]
+mod owned_tx;
+mod receive_payload;
+use receive_payload::ReceivePayload;
 
 macro_rules! tcp_trace {
     ($($arg:expr),*) => (net_log!(trace, $($arg),*));
@@ -475,6 +479,8 @@ pub struct Socket<'a> {
     rx_buffer: SocketBuffer<'a>,
     rx_fin_received: bool,
     tx_buffer: SocketBuffer<'a>,
+    #[cfg(feature = "tcp-owned-tx")]
+    owned_tx: owned_tx::Records,
     /// Interval after which, if no inbound packets are received, the connection is aborted.
     timeout: Option<Duration>,
     /// Interval at which keep-alive packets will be sent.
@@ -484,6 +490,7 @@ pub struct Socket<'a> {
     /// Address passed to listen(). Listen address is set when listen() is called and
     /// used every time the socket is reset back to the LISTEN state.
     listen_endpoint: IpListenEndpoint,
+    listen_peer: Option<IpEndpoint>,
     /// Current 4-tuple (local and remote endpoints).
     tuple: Option<Tuple>,
     /// The sequence number corresponding to the beginning of the transmit buffer.
@@ -503,6 +510,9 @@ pub struct Socket<'a> {
     /// The sending window scaling factor advertised to remotes which support RFC 1323.
     /// It is zero if the window <= 64KiB and/or the remote does not support it.
     remote_win_shift: u8,
+    // Largest receive window the application plans to allocate after the handshake.
+    #[cfg(feature = "alloc")]
+    receive_growth_shift: u8,
     /// The remote window size, relative to local_seq_no
     /// I.e. we're allowed to send octets until local_seq_no+remote_win_len
     remote_win_len: usize,
@@ -523,6 +533,12 @@ pub struct Socket<'a> {
     local_rx_dup_acks: u8,
     /// If a fast retransmit needs to occur
     pending_fast_retransmit: bool,
+    /// End of the flight for which fast retransmit was entered (serial arithmetic).
+    fast_recovery_end: Option<TcpSeqNumber>,
+    /// Reordering grace period after the peer SACKs bytes above SND.UNA.
+    sack_gap_deadline: Option<Instant>,
+    /// A valid SACK permits one additional transmission if the first repair is lost.
+    sack_retry_eligible: bool,
 
     /// Duration for Delayed ACK. If None no ACKs will be delayed.
     ack_delay: Option<Duration>,
@@ -592,12 +608,15 @@ impl<'a> Socket<'a> {
             rtte: RttEstimator::default(),
             assembler: Assembler::new(),
             tx_buffer,
+            #[cfg(feature = "tcp-owned-tx")]
+            owned_tx: owned_tx::Records::default(),
             rx_buffer,
             rx_fin_received: false,
             timeout: None,
             keep_alive: None,
             hop_limit: None,
             listen_endpoint: IpListenEndpoint::default(),
+            listen_peer: None,
             tuple: None,
             local_seq_no: TcpSeqNumber::default(),
             remote_seq_no: TcpSeqNumber::default(),
@@ -606,6 +625,8 @@ impl<'a> Socket<'a> {
             remote_last_win: 0,
             remote_win_len: 0,
             remote_win_shift: rx_cap_log2.saturating_sub(16) as u8,
+            #[cfg(feature = "alloc")]
+            receive_growth_shift: 0,
             remote_win_scale: None,
             remote_has_sack: false,
             remote_mss: DEFAULT_MSS,
@@ -614,6 +635,9 @@ impl<'a> Socket<'a> {
             local_rx_last_seq: None,
             local_rx_dup_acks: 0,
             pending_fast_retransmit: false,
+            fast_recovery_end: None,
+            sack_gap_deadline: None,
+            sack_retry_eligible: false,
             ack_delay: Some(ACK_DELAY_DEFAULT),
             ack_delay_timer: AckDelayTimer::Idle,
             challenge_ack_timer: Instant::from_secs(0),
@@ -883,6 +907,14 @@ impl<'a> Socket<'a> {
         self.listen_endpoint
     }
 
+    /// Listen for a single pre-admitted client on a shared local endpoint.
+    pub fn listen_from(&mut self, local: IpEndpoint, peer: IpEndpoint) -> Result<(), ListenError> {
+        self.listen(local)?;
+        self.listen_peer = Some(peer);
+        Ok(())
+    }
+
+
     /// Return the local endpoint, or None if not connected.
     #[inline]
     pub fn local_endpoint(&self) -> Option<IpEndpoint> {
@@ -908,11 +940,20 @@ impl<'a> Socket<'a> {
         self.state = State::Closed;
         self.timer = Timer::new();
         self.rtte = RttEstimator::default();
+        self.pending_fast_retransmit = false;
+        self.fast_recovery_end = None;
+        self.sack_gap_deadline = None;
+        self.sack_retry_eligible = false;
+        self.local_rx_dup_acks = 0;
+        self.local_rx_last_ack = None;
         self.assembler = Assembler::new();
         self.tx_buffer.clear();
+        #[cfg(feature = "tcp-owned-tx")]
+        { self.owned_tx = owned_tx::Records::default(); }
         self.rx_buffer.clear();
         self.rx_fin_received = false;
         self.listen_endpoint = IpListenEndpoint::default();
+        self.listen_peer = None;
         self.tuple = None;
         self.local_seq_no = TcpSeqNumber::default();
         self.remote_seq_no = TcpSeqNumber::default();
@@ -922,6 +963,8 @@ impl<'a> Socket<'a> {
         self.remote_win_len = 0;
         self.remote_win_scale = None;
         self.remote_win_shift = rx_cap_log2.saturating_sub(16) as u8;
+        #[cfg(feature = "alloc")]
+        { self.remote_win_shift = self.remote_win_shift.max(self.receive_growth_shift); }
         self.remote_mss = DEFAULT_MSS;
         self.remote_last_ts = None;
         self.ack_delay_timer = AckDelayTimer::Idle;
@@ -1274,6 +1317,26 @@ impl<'a> Socket<'a> {
         Ok(result)
     }
 
+    /// Transfer a whole immutable buffer to TCP until its bytes are acknowledged
+    /// or the socket is dropped/reset. Successful admission empties `data`.
+    /// Backpressure returns false and leaves ownership with the caller.
+    /// `release` can wipe the payload before its allocation is freed.
+    #[cfg(feature = "tcp-owned-tx")]
+    pub fn send_owned(&mut self, data: &mut alloc::vec::Vec<u8>, release: fn(&mut [u8])) -> Result<bool, SendError> {
+        let len = data.len();
+        let queued = self.tx_buffer.len();
+        let room = len > 0 && len <= self.tx_buffer.window() && self.owned_tx.reserve();
+        let accepted = self.send_impl(|ring| {
+            if !room { return (0, false); }
+            ring.enqueue_unallocated(len);
+            (len, true)
+        })?;
+        if accepted {
+            self.owned_tx.push(queued, core::mem::take(data), release);
+        }
+        Ok(accepted)
+    }
+
     /// Call `f` with the largest contiguous slice of octets in the transmit buffer,
     /// and enqueue the amount of elements returned by `f`.
     ///
@@ -1361,6 +1424,79 @@ impl<'a> Socket<'a> {
             let size = rx_buffer.dequeue_slice(data);
             (size, size)
         })
+    }
+
+    /// Reserve TCP window-scale bits before connecting or listening. The advertised
+    /// window still uses the free space in the current ring on every segment.
+    #[cfg(feature = "alloc")]
+    pub fn plan_receive_growth(&mut self, capacity: usize) -> bool {
+        if self.state != State::Closed || capacity < self.rx_buffer.capacity() || capacity as u64 > (1 << 30) {
+            return false;
+        }
+        let bits = usize::BITS - capacity.leading_zeros();
+        self.receive_growth_shift = bits.saturating_sub(16).min(14) as u8;
+        true
+    }
+
+    /// Grow only at an empty receive boundary, keeping all negotiated TCP state.
+    #[cfg(feature = "alloc")]
+    pub fn try_grow_empty_receive_buffer(&mut self, capacity: usize) -> bool {
+        self.rx_buffer.is_empty() && self.try_grow_receive_buffer(capacity)
+    }
+
+    /// Grow the receive ring, preserving its unread sequence and the negotiated
+    /// scale. Outstanding out-of-order data keeps its current backing storage.
+    #[cfg(feature = "alloc")]
+    pub fn try_grow_receive_buffer(&mut self, capacity: usize) -> bool {
+        if capacity <= self.rx_buffer.capacity() || capacity as u64 > (1 << 30) || !self.assembler.is_empty() {
+            return false;
+        }
+        let mut bytes = alloc::vec::Vec::new();
+        if bytes.try_reserve_exact(capacity).is_err() { return false; }
+        bytes.resize(capacity, 0);
+        let unread = self.rx_buffer.len();
+        let copied = self.rx_buffer.read_allocated(0, &mut bytes[..unread]);
+        debug_assert_eq!(copied, unread);
+        let mut grown = SocketBuffer::new(bytes);
+        grown.enqueue_unallocated(unread);
+        self.rx_buffer = grown;
+        true
+    }
+
+    /// Exchange all readable bytes for empty storage without copying payloads.
+    ///
+    /// The replacement must be empty and have the same capacity as the current
+    /// receive buffer. On success the returned ring preserves the received
+    /// data's wrap position, and consumption has the same sequence/window
+    /// semantics as `recv`. This operation allocates no storage.
+    ///
+    /// On failure the replacement is returned unchanged and no bytes are
+    /// consumed. Exchange requires an open readable receive half, at least one
+    /// byte, at most `max_bytes`, and no outstanding out-of-order data. Callers
+    /// may fall back to `recv` when these conditions are not met.
+    ///
+    /// Both backing stores retain their ordinary Rust lifetimes. Integrators
+    /// with independently reclaimable task arenas must additionally ensure
+    /// that each store remains valid after transferring it to its new owner.
+    #[cfg(feature = "tcp-buffer-exchange")]
+    pub fn exchange_receive_buffer(
+        &mut self,
+        replacement: SocketBuffer<'a>,
+        max_bytes: usize,
+    ) -> Result<SocketBuffer<'a>, SocketBuffer<'a>> {
+        let length = self.rx_buffer.len();
+        if self.recv_error_check().is_err()
+            || length == 0
+            || length > max_bytes
+            || !self.assembler.is_empty()
+            || !replacement.is_empty()
+            || replacement.capacity() != self.rx_buffer.capacity()
+        {
+            return Err(replacement);
+        }
+        let received = core::mem::replace(&mut self.rx_buffer, replacement);
+        self.remote_seq_no += length;
+        Ok(received)
     }
 
     /// Peek at a sequence of received octets without removing them from
@@ -1457,6 +1593,11 @@ impl<'a> Socket<'a> {
     }
 
     pub(crate) fn rst_reply(ip_repr: &IpRepr, repr: &TcpRepr) -> (IpRepr, TcpRepr<'static>) {
+        Self::rst_reply_with_payload_len(ip_repr, repr, repr.payload.len())
+    }
+
+    fn rst_reply_with_payload_len(ip_repr: &IpRepr, repr: &TcpRepr, payload_len: usize)
+        -> (IpRepr, TcpRepr<'static>) {
         debug_assert!(repr.control != TcpControl::Rst);
 
         let (ip_reply_repr, mut reply_repr) = Self::reply(ip_repr, repr);
@@ -1466,7 +1607,7 @@ impl<'a> Socket<'a> {
         reply_repr.control = TcpControl::Rst;
         reply_repr.seq_number = repr.ack_number.unwrap_or_default();
         if repr.control == TcpControl::Syn && repr.ack_number.is_none() {
-            reply_repr.ack_number = Some(repr.seq_number + repr.segment_len());
+            reply_repr.ack_number = Some(repr.seq_number + payload_len + repr.control.len());
         }
 
         (ip_reply_repr, reply_repr)
@@ -1579,14 +1720,37 @@ impl<'a> Socket<'a> {
                 None => true,
             };
             addr_ok && repr.dst_port != 0 && repr.dst_port == self.listen_endpoint.port
+                && self.listen_peer.map_or(true, |peer| {
+                    peer.addr == ip_repr.src_addr() && peer.port == repr.src_port
+                })
         }
     }
 
+    #[inline]
     pub(crate) fn process(
         &mut self,
         cx: &mut Context,
         ip_repr: &IpRepr,
         repr: &TcpRepr,
+    ) -> Option<(IpRepr, TcpRepr<'static>)> {
+        self.process_payload(cx, ip_repr, repr, repr.payload)
+    }
+
+    /// The ingress owner must validate headers/checksums before calling, just
+    /// as for process(). Payload bytes are borrowed only for this invocation.
+    /// The metadata representation must not also contain a contiguous payload.
+    #[cfg(feature = "tcp-scatter-receive")]
+    pub(crate) fn process_scattered(
+        &mut self, cx: &mut Context, ip_repr: &IpRepr, repr: &TcpRepr,
+        fragments: &[&[u8]],
+    ) -> Result<Option<(IpRepr, TcpRepr<'static>)>, crate::wire::Error> {
+        if !repr.payload.is_empty() { return Err(crate::wire::Error); }
+        let payload = receive_payload::Scattered::new(fragments).ok_or(crate::wire::Error)?;
+        Ok(self.process_payload(cx, ip_repr, repr, payload))
+    }
+
+    fn process_payload<P: ReceivePayload>(
+        &mut self, cx: &mut Context, ip_repr: &IpRepr, repr: &TcpRepr, incoming: P,
     ) -> Option<(IpRepr, TcpRepr<'static>)> {
         debug_assert!(self.accepts(cx, ip_repr, repr));
 
@@ -1626,7 +1790,7 @@ impl<'a> Socket<'a> {
             (State::SynSent, TcpControl::Syn, Some(ack_number)) => {
                 if ack_number != self.local_seq_no + 1 {
                     net_debug!("unacceptable SYN|ACK in response to initial SYN");
-                    return Some(Self::rst_reply(ip_repr, repr));
+                    return Some(Self::rst_reply_with_payload_len(ip_repr, repr, incoming.len()));
                 }
             }
             // TCP simultaneous open.
@@ -1649,7 +1813,7 @@ impl<'a> Socket<'a> {
                 net_debug!(
                     "expecting a SYN|ACK, received an ACK with the wrong ack_number, sending RST."
                 );
-                return Some(Self::rst_reply(ip_repr, repr));
+                return Some(Self::rst_reply_with_payload_len(ip_repr, repr, incoming.len()));
             }
             // Anything else in the SYN-SENT state is invalid.
             (State::SynSent, _, _) => {
@@ -1665,7 +1829,7 @@ impl<'a> Socket<'a> {
             (State::SynReceived, _, Some(ack_number)) => {
                 if ack_number != self.local_seq_no + 1 {
                     net_debug!("unacceptable ACK in response to SYN|ACK");
-                    return Some(Self::rst_reply(ip_repr, repr));
+                    return Some(Self::rst_reply_with_payload_len(ip_repr, repr, incoming.len()));
                 }
             }
             // Every acknowledgement must be for transmitted but unacknowledged data.
@@ -1710,11 +1874,11 @@ impl<'a> Socket<'a> {
             window_start
         };
         let segment_start = repr.seq_number;
-        let segment_end = repr.seq_number + repr.payload.len();
+        let segment_end = repr.seq_number + incoming.len();
 
         let (payload, payload_offset) = match self.state {
             // In LISTEN and SYN-SENT states, we have not yet synchronized with the remote end.
-            State::Listen | State::SynSent => (&[][..], 0),
+            State::Listen | State::SynSent => (incoming.slice(0..0), 0),
             _ => {
                 // https://www.rfc-editor.org/rfc/rfc9293.html#name-segment-acceptability-tests
                 let segment_in_window = match (
@@ -1779,7 +1943,7 @@ impl<'a> Socket<'a> {
                     self.local_rx_last_seq = Some(repr.seq_number);
 
                     (
-                        &repr.payload[overlap_start - segment_start..overlap_end - segment_start],
+                        incoming.slice(overlap_start - segment_start..overlap_end - segment_start),
                         overlap_start - window_start,
                     )
                 } else {
@@ -1818,7 +1982,7 @@ impl<'a> Socket<'a> {
                     // One per second is ample for a restarted peer to complete
                     // the challenge exchange, since it retransmits its SYN on
                     // its own timer.
-                    if !repr.payload.is_empty()
+                    if !incoming.is_empty()
                         && matches!(
                             repr.control,
                             TcpControl::None | TcpControl::Psh | TcpControl::Fin
@@ -2082,6 +2246,8 @@ impl<'a> Socket<'a> {
                 self.tx_buffer.len() - ack_len
             );
             self.tx_buffer.dequeue_allocated(ack_len);
+            #[cfg(feature = "tcp-owned-tx")]
+            self.owned_tx.acknowledge(ack_len);
 
             // There's new room available in tx_buffer, wake the waiting task if any.
             #[cfg(feature = "async")]
@@ -2097,7 +2263,7 @@ impl<'a> Socket<'a> {
                 // Increment duplicate ACK count, notify congestion controller and
                 // set for retransmit if we just received the third duplicate ACK
                 Some(last_rx_ack)
-                    if repr.payload.is_empty()
+                    if incoming.is_empty()
                         && last_rx_ack == ack_number
                         && ack_number < self.remote_last_seq
                         && !is_window_update =>
@@ -2142,17 +2308,50 @@ impl<'a> Socket<'a> {
                     // Notify of fresh ACK
                     self.rtte.on_ack(cx.now(), ack_number);
                     let new_flight_size = self.flight_size().saturating_sub(ack_len);
-                    self.congestion_controller.inner_mut().on_ack(
-                        cx.now(),
-                        ack_len,
-                        new_flight_size,
-                        &self.rtte,
-                    );
+                    let controller = self.congestion_controller.inner_mut();
+                    if ack_len > 0 && self.fast_recovery_end.is_some_and(|end| ack_number < end) {
+                        controller.on_partial_ack(cx.now(), ack_len, new_flight_size, &self.rtte);
+                    } else {
+                        controller.on_ack(cx.now(), ack_len, new_flight_size, &self.rtte);
+                    }
                 }
             };
 
             // We've processed everything in the incoming segment, so advance the local
             // sequence number past it.
+            // A small out-of-order burst may result in only one SACK report.
+            // Arm once for this cumulative ACK. A later ACK cancels the old
+            // gap, and duplicate reports must not postpone its deadline.
+            if ack_len > 0 || new_remote_win_len == 0 {
+                self.sack_retry_eligible = false;
+                self.sack_gap_deadline = None;
+            }
+            if self.sack_gap_deadline.is_none() && (self.fast_recovery_end.is_none() || ack_len > 0)
+                && self.remote_has_sack && self.rtte.have_measurement
+                && new_remote_win_len != 0 && ack_number < self.remote_last_seq
+                && repr.sack_ranges.iter().flatten().any(|&(left, right)| {
+                    let start = left.wrapping_sub(ack_number.0 as u32);
+                    let end = right.wrapping_sub(ack_number.0 as u32);
+                    start > 0 && start < end && end as usize <= self.remote_last_seq - ack_number
+                })
+            {
+                self.sack_retry_eligible = true;
+                if self.fast_recovery_end.is_none() {
+                    let grace = Duration::from_millis(u64::from(self.rtte.srtt.max(10)));
+                    self.sack_gap_deadline = Some(cx.now() + grace);
+                }
+            }
+            if let Some(end) = self.fast_recovery_end {
+                if ack_number >= end {
+                    self.fast_recovery_end = None;
+                    self.pending_fast_retransmit = false;
+                } else if ack_len > 0 {
+                    // A partial ACK after fast retransmit exposes the next loss
+                    // in the same flight. The peer may already hold all later
+                    // segments, so no further duplicate ACKs need arrive.
+                    self.pending_fast_retransmit = new_remote_win_len != 0;
+                }
+            }
             self.local_seq_no = ack_number;
 
             // During retransmission, if an earlier segment got lost but later was
@@ -2210,6 +2409,15 @@ impl<'a> Socket<'a> {
 
         let assembler_was_empty = self.assembler.is_empty();
 
+        // Only a drained, in-order stream may change physical ring origin.
+        // Unallocated out-of-order data is still relative to the old origin.
+        #[cfg(feature = "tcp-align-empty-rx")]
+        if assembler_was_empty && self.rx_buffer.is_empty() && payload_offset == 0 {
+            if let Some(alignment) = payload.first_alignment() {
+                self.rx_buffer.align_empty_to(alignment);
+            }
+        }
+
         // Try adding payload octets to the assembler.
         let Ok(contig_len) = self
             .assembler
@@ -2229,7 +2437,7 @@ impl<'a> Socket<'a> {
             payload_len,
             payload_offset
         );
-        let len_written = self.rx_buffer.write_unallocated(payload_offset, payload);
+        let len_written = payload.write_into(&mut self.rx_buffer, payload_offset);
         debug_assert!(len_written == payload_len);
 
         if contig_len != 0 {
@@ -2430,6 +2638,9 @@ impl<'a> Socket<'a> {
         }
     }
 
+    #[cfg(feature = "tcp-segmentation")]
+    pub(crate) fn segmentation_mss(&self) -> usize { self.remote_mss }
+
     pub(crate) fn dispatch<F, E>(&mut self, cx: &mut Context, emit: F) -> Result<(), E>
     where
         F: FnOnce(&mut Context, PacketMeta, (IpRepr, TcpRepr)) -> Result<(), E>,
@@ -2466,12 +2677,26 @@ impl<'a> Socket<'a> {
             .inner_mut()
             .pre_transmit(cx.now());
 
+        if self.sack_gap_deadline.is_some_and(|at| cx.now() >= at) {
+            self.sack_gap_deadline = None;
+            if !self.timer.should_retransmit(cx.now()) && self.timer.is_retransmit()
+                && self.remote_win_len != 0
+                && self.local_seq_no < self.remote_last_seq {
+                if self.fast_recovery_end.is_some() {
+                    self.pending_fast_retransmit = true;
+                } else {
+                    self.timer.set_for_fast_retransmit();
+                }
+            }
+        }
+
         // Check if any state needs to be changed because of a timer.
         if self.timed_out(cx.now()) {
             // If a timeout expires, we should abort the connection.
             net_debug!("timeout exceeded");
             self.set_state(State::Closed);
         } else if self.timer.should_retransmit(cx.now()) {
+            self.sack_gap_deadline = None;
             if let Timer::Retransmit { .. } = self.timer {
                 // If a retransmit timer expired, we should resend data starting at the last ACK.
                 net_debug!("retransmitting after rto");
@@ -2485,6 +2710,9 @@ impl<'a> Socket<'a> {
                 // Rewind "last sequence number sent", as if we never
                 // had sent them. This will cause all data in the queue
                 // to be sent again.
+                self.fast_recovery_end = None;
+                self.sack_retry_eligible = false;
+                self.pending_fast_retransmit = false;
                 self.remote_last_seq = self.local_seq_no;
 
                 // Inform RTTE, so that it can can handle RTO backoff
@@ -2499,6 +2727,7 @@ impl<'a> Socket<'a> {
                     .inner_mut()
                     .on_loss(cx.now(), in_flight);
 
+                self.fast_recovery_end.get_or_insert(self.remote_last_seq);
                 self.pending_fast_retransmit = true;
             }
 
@@ -2634,9 +2863,10 @@ impl<'a> Socket<'a> {
                 let offset = if self.pending_fast_retransmit {
                     let size = effective_mss.min(self.tx_buffer.len());
                     repr.seq_number = self.local_seq_no;
-                    repr.payload = self.tx_buffer.get_allocated(0, size);
-
-                    self.pending_fast_retransmit = false;
+                    #[cfg(feature = "tcp-owned-tx")]
+                    { repr.payload = self.owned_tx.payload(&self.tx_buffer, 0, size); }
+                    #[cfg(not(feature = "tcp-owned-tx"))]
+                    { repr.payload = self.tx_buffer.get_allocated(0, size); }
 
                     0
                 } else {
@@ -2694,6 +2924,13 @@ impl<'a> Socket<'a> {
                         .unwrap_or(effective_mss)
                     };
 
+                    #[cfg(feature = "tcp-segmentation")]
+                    let device_limit = if matches!(self.state, State::Established | State::CloseWait)
+                        && matches!(ip_repr, IpRepr::Ipv4(_)) && repr.timestamp.is_none()
+                        && self.remote_mss >= 64 && !is_zero_window_probe {
+                        cx.tcp_segmented_len().map(|max| max - 54).unwrap_or(device_limit)
+                    } else { device_limit };
+
                     let size = if is_zero_window_probe {
                         // Zero-window probes are exempt from the congestion window: they
                         // are sent precisely when normal transmission is impossible, and
@@ -2706,7 +2943,10 @@ impl<'a> Socket<'a> {
                     };
 
                     let offset = self.flight_size();
-                    repr.payload = self.tx_buffer.get_allocated(offset, size);
+                    #[cfg(feature = "tcp-owned-tx")]
+                    { repr.payload = self.owned_tx.payload(&self.tx_buffer, offset, size); }
+                    #[cfg(not(feature = "tcp-owned-tx"))]
+                    { repr.payload = self.tx_buffer.get_allocated(offset, size); }
 
                     #[cfg(feature = "segmentation-offload")]
                     if repr.payload.len() > effective_mss {
@@ -2718,6 +2958,7 @@ impl<'a> Socket<'a> {
 
                     offset
                 };
+
 
                 // If we've sent everything we had in the buffer, follow it with the PSH or FIN
                 // flags, depending on whether the transmit half of the connection is open.
@@ -2789,6 +3030,22 @@ impl<'a> Socket<'a> {
         // for sure will not be successfully transmitted.
         ip_repr.set_payload_len(repr.buffer_len());
         emit(cx, packet_meta, (ip_repr, repr))?;
+
+        // The device may reject a submission while its bounded TX queue is
+        // full. Keep the retry obligation until emit actually accepts it:
+        // dispatch already consumed FastRetransmit above, so clearing this
+        // flag before emit can leave outstanding data without any retry timer.
+        if !repr.payload.is_empty() {
+            if self.pending_fast_retransmit && self.sack_retry_eligible {
+                // The receiver can already hold the rest of the flight. If this
+                // repair is lost there may be no more duplicate ACKs to trigger
+                // another. Keep the ordinary RTO running for any further loss.
+                let delay = Duration::from_millis((4 * u64::from(self.rtte.srtt)).max(50));
+                self.sack_gap_deadline = Some(cx.now() + delay);
+                self.sack_retry_eligible = false;
+            }
+            self.pending_fast_retransmit = false;
+        }
 
         // We've sent something, whether useful data or a keep-alive packet, so rewind
         // the keep-alive timer.
@@ -2893,7 +3150,8 @@ impl<'a> Socket<'a> {
             };
 
             // We wait for the earliest of our timers to fire.
-            *[self.timer.poll_at(), timeout_poll_at, delayed_ack_poll_at]
+            let gap_poll_at = self.sack_gap_deadline.map_or(PollAt::Ingress, PollAt::Time);
+            *[self.timer.poll_at(), timeout_poll_at, delayed_ack_poll_at, gap_poll_at]
                 .iter()
                 .min()
                 .unwrap_or(&PollAt::Ingress)
@@ -3066,7 +3324,17 @@ mod test {
 
         assert!(socket.socket.accepts(&mut socket.cx, &ip_repr, repr));
 
-        match socket.socket.process(&mut socket.cx, &ip_repr, repr) {
+        #[cfg(feature = "tcp-scatter-receive")]
+        let response = {
+            // Run the existing TCP golden tests through fragmented storage too.
+            let midpoint = repr.payload.len() / 2;
+            let fragments = [&repr.payload[..midpoint], &[][..], &repr.payload[midpoint..]];
+            let metadata = TcpRepr { payload: &[], ..*repr };
+            socket.socket.process_scattered(&mut socket.cx, &ip_repr, &metadata, &fragments).unwrap()
+        };
+        #[cfg(not(feature = "tcp-scatter-receive"))]
+        let response = socket.socket.process(&mut socket.cx, &ip_repr, repr);
+        match response {
             Some((_ip_repr, repr)) => {
                 net_trace!("recv: {}", repr);
                 Some(repr)
@@ -3233,6 +3501,51 @@ mod test {
 
     fn socket_established() -> TestSocket {
         socket_established_with_buffer_sizes(64, 64)
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn planned_window_growth_preserves_wrapped_unread_bytes() {
+        let mut s = socket_with_buffer_sizes(32, 8);
+        assert!(s.plan_receive_growth(128 * 1024));
+        s.reset();
+        s.state = State::Established;
+        assert_eq!(s.remote_win_shift, 2);
+        assert!(!s.plan_receive_growth(1024 * 1024));
+        let seq = s.remote_seq_no;
+        s.rx_buffer.enqueue_slice(b"abcdef");
+        let mut consumed = [0; 5];
+        assert_eq!(s.recv_slice(&mut consumed), Ok(5));
+        s.rx_buffer.enqueue_slice(b"GHIJ");
+        s.assembler.add(2, 1).unwrap();
+        assert!(!s.try_grow_receive_buffer(128 * 1024));
+        s.assembler.clear();
+        assert!(s.try_grow_receive_buffer(128 * 1024));
+        assert_eq!(s.remote_seq_no, seq + 5);
+        assert_eq!(s.remote_win_shift, 2);
+        assert_eq!(s.recv_slice(&mut consumed), Ok(5));
+        assert_eq!(&consumed, b"fGHIJ");
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn growing_an_empty_ring_preserves_tcp_sequence_and_window_scale() {
+        let mut s = socket_established_with_buffer_sizes(32, 32);
+        let sequence = s.remote_seq_no;
+        let shift = s.remote_win_shift;
+        s.rx_buffer.enqueue_slice(b"abc");
+        assert!(!s.try_grow_empty_receive_buffer(128));
+        let mut bytes = [0; 3];
+        assert_eq!(s.recv_slice(&mut bytes), Ok(3));
+        assert_eq!(&bytes, b"abc");
+        s.assembler.add(4, 3).unwrap();
+        assert!(!s.try_grow_empty_receive_buffer(128));
+        s.assembler.clear();
+        assert!(s.try_grow_empty_receive_buffer(128));
+        assert_eq!((s.remote_seq_no, s.remote_win_shift), (sequence + 3, shift));
+        assert_eq!(s.recv_capacity(), 128);
+        assert!(s.window_to_update());
+        assert!(!s.try_grow_empty_receive_buffer(64));
     }
 
     fn socket_fin_wait_1() -> TestSocket {
@@ -4797,6 +5110,33 @@ mod test {
             }
         );
         assert_eq!(s.tx_buffer.len(), 0);
+    }
+
+    #[cfg(feature = "tcp-owned-tx")]
+    #[test]
+    fn owned_send_keeps_data_on_decline_and_releases_on_ack() {
+        use core::sync::atomic::{AtomicBool, Ordering};
+        static RELEASED: AtomicBool = AtomicBool::new(false);
+        let mut s = socket_established_with_buffer_sizes(6, 64);
+        let mut bytes = b"abcdef".to_vec();
+        assert!(s.send_owned(&mut bytes, |data| {
+            assert_eq!(data, b"abcdef");
+            RELEASED.store(true, Ordering::Relaxed);
+        }).unwrap());
+        assert!(bytes.is_empty());
+        let mut second = b"next".to_vec();
+        assert!(!s.send_owned(&mut second, |_| {}).unwrap());
+        assert_eq!(second, b"next");
+        recv!(s, [TcpRepr {
+            seq_number: LOCAL_SEQ + 1, ack_number: Some(REMOTE_SEQ + 1),
+            payload: b"abcdef", ..RECV_TEMPL
+        }]);
+        send!(s, TcpRepr { seq_number: REMOTE_SEQ + 1, ack_number: Some(LOCAL_SEQ + 4), ..SEND_TEMPL });
+        assert!(!RELEASED.load(Ordering::Relaxed));
+        assert_eq!(s.send_queue(), 3);
+        send!(s, TcpRepr { seq_number: REMOTE_SEQ + 1, ack_number: Some(LOCAL_SEQ + 7), ..SEND_TEMPL });
+        assert!(RELEASED.load(Ordering::Relaxed));
+        assert_eq!(s.send_queue(), 0);
     }
 
     #[test]
@@ -6933,6 +7273,157 @@ mod test {
     }
 
     #[test]
+    fn test_fast_retransmit_survives_exhausted_device() {
+        let mut s = socket_established();
+        s.remote_mss = 3;
+        s.send_slice(b"aaaBBBcccDDD").unwrap();
+        for _ in 0..4 {
+            recv(&mut s, Instant::ZERO, |r| { assert!(r.is_ok()); });
+        }
+        let frontier = s.remote_last_seq;
+        s.timer.set_for_fast_retransmit();
+        // Both full device queues and failed neighbor resolution reject emit.
+        for _ in 0..3 {
+            let rejected: Result<(), ()> = s.socket.dispatch(&mut s.cx, |_, _, (_, tcp)| {
+                assert_eq!(tcp.seq_number, LOCAL_SEQ + 1);
+                assert_eq!(tcp.payload, b"aaa");
+                Err(())
+            });
+            assert_eq!(rejected, Err(()));
+            assert!(s.pending_fast_retransmit);
+            assert_eq!(s.remote_last_seq, frontier);
+        }
+        recv(&mut s, Instant::ZERO, |r| {
+            let tcp = r.unwrap();
+            assert_eq!(tcp.seq_number, LOCAL_SEQ + 1);
+            assert_eq!(tcp.payload, b"aaa");
+        });
+        assert!(!s.pending_fast_retransmit);
+        assert!(s.timer.is_retransmit());
+        assert_eq!(s.remote_last_seq, frontier);
+    }
+
+    #[test]
+    fn sparse_sack_waits_for_reordering_then_recovers_the_gap() {
+        for gap_filled in [false, true] {
+            let mut s = socket_established();
+            s.remote_has_sack = true;
+            s.rtte.sample(4);
+            s.remote_mss = 3;
+            s.send_slice(b"aaaBBBccc").unwrap();
+            for _ in 0..3 {
+                recv(&mut s, Instant::ZERO, |r| assert!(r.is_ok()));
+            }
+            let report = TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1),
+                sack_ranges: [Some(((LOCAL_SEQ + 7).0 as u32, (LOCAL_SEQ + 10).0 as u32)), None, None],
+                ..SEND_TEMPL
+            };
+            send!(s, time 1, report);
+            send!(s, time 5, report);
+            recv_nothing!(s, time 9);
+            if gap_filled {
+                send!(s, time 10, TcpRepr {
+                    seq_number: REMOTE_SEQ + 1,
+                    ack_number: Some(LOCAL_SEQ + 10),
+                    ..SEND_TEMPL
+                });
+                recv_nothing!(s, time 11);
+            } else {
+                recv(&mut s, Instant::from_millis(11), |r| assert_eq!(r.unwrap().payload, b"aaa"));
+                let deadline = s.sack_gap_deadline.unwrap();
+                let original_rto = s.timer;
+                recv(&mut s, deadline, |r| assert_eq!(r.unwrap().payload, b"aaa"));
+                assert_eq!(s.timer, original_rto);
+                assert!(s.sack_gap_deadline.is_none());
+                assert!(s.timer.is_retransmit());
+                send!(s, time 70, report);
+                assert!(s.sack_gap_deadline.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn sack_repair_retry_is_cancelled_by_progress_or_a_closed_window() {
+        for close_window in [false, true] {
+            let mut s = socket_established();
+            s.remote_has_sack = true;
+            s.rtte.sample(4);
+            s.remote_mss = 3;
+            s.send_slice(b"aaaBBB").unwrap();
+            for _ in 0..2 {
+                recv(&mut s, Instant::ZERO, |r| assert!(r.is_ok()));
+            }
+            send!(s, time 1, TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1),
+                sack_ranges: [Some(((LOCAL_SEQ + 4).0 as u32, (LOCAL_SEQ + 7).0 as u32)), None, None],
+                ..SEND_TEMPL
+            });
+            recv(&mut s, Instant::from_millis(11), |r| assert_eq!(r.unwrap().payload, b"aaa"));
+            assert!(s.sack_gap_deadline.is_some());
+            send!(s, time 12, TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(if close_window { LOCAL_SEQ + 1 } else { LOCAL_SEQ + 7 }),
+                window_len: if close_window { 0 } else { SEND_TEMPL.window_len },
+                ..SEND_TEMPL
+            });
+            assert!(s.sack_gap_deadline.is_none());
+            assert!(!s.sack_retry_eligible);
+        }
+    }
+
+    #[test]
+    fn stale_and_unsent_sack_blocks_do_not_start_recovery() {
+        let mut s = socket_established();
+        s.remote_has_sack = true;
+        s.rtte.sample(4);
+        s.send_slice(b"abc").unwrap();
+        recv(&mut s, Instant::ZERO, |r| assert_eq!(r.unwrap().payload, b"abc"));
+        for (left, right) in [(0, 1), (2, 20), (3, 2)] {
+            send!(s, time 1, TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1),
+                sack_ranges: [Some(((LOCAL_SEQ + left).0 as u32, (LOCAL_SEQ + right).0 as u32)), None, None],
+                ..SEND_TEMPL
+            });
+            assert!(s.sack_gap_deadline.is_none());
+        }
+    }
+
+    #[test]
+    fn partial_ack_recovers_next_loss_without_waiting_for_rto() {
+        let mut s = socket_established();
+        s.remote_mss = 3;
+        s.send_slice(b"aaaBBBcccDDD").unwrap();
+        for _ in 0..4 {
+            recv(&mut s, Instant::ZERO, |r| assert!(r.is_ok()));
+        }
+        let end = s.remote_last_seq;
+        s.timer.set_for_fast_retransmit();
+        recv(&mut s, Instant::ZERO, |r| assert_eq!(r.unwrap().payload, b"aaa"));
+        send!(s, time 1, TcpRepr {
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(LOCAL_SEQ + 4),
+            ..SEND_TEMPL
+        });
+        recv(&mut s, Instant::from_millis(2), |r| {
+            let packet = r.unwrap();
+            assert_eq!(packet.seq_number, LOCAL_SEQ + 4);
+            assert_eq!(packet.payload, b"BBB");
+        });
+        assert_eq!(s.remote_last_seq, end);
+        send!(s, time 3, TcpRepr {
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(end),
+            ..SEND_TEMPL
+        });
+        assert!(s.fast_recovery_end.is_none());
+        assert!(!s.pending_fast_retransmit);
+    }
+
+    #[test]
     fn test_fast_retransmit_after_triple_duplicate_ack() {
         let mut s = socket_established();
         s.remote_mss = 3;
@@ -7579,6 +8070,8 @@ mod test {
             ..socket_listen()
         };
         s.tx_buffer = SocketBuffer::new(vec![0; 2 * MAX_SEGMENTABLE_SIZE]);
+        // Isolate the device segmentation limit from the initial Reno window.
+        s.set_congestion_control(CongestionControl::None);
 
         send!(
             s,
@@ -7812,6 +8305,213 @@ mod test {
             payload:    &b"123456"[..],
             ..RECV_TEMPL
         }), exact);
+    }
+
+    #[cfg(feature = "tcp-scatter-receive")]
+    #[test]
+    fn test_scattered_receive_matches_contiguous_window_clipping_and_wrap() {
+        let bytes: Vec<u8> = (0..48).map(|n| (n * 7 + 3) as u8).collect();
+        for split in 0..=bytes.len() {
+            for displacement in [-8i32, 0, 8, 24, 32, 40] {
+                for sequence in [REMOTE_SEQ + 1, TcpSeqNumber(i32::MAX - 4)] {
+                    let mut contiguous = socket_established_with_buffer_sizes(64, 32);
+                    let mut scattered = socket_established_with_buffer_sizes(64, 32);
+                    for s in [&mut contiguous, &mut scattered] {
+                        s.remote_seq_no = sequence;
+                        s.remote_last_ack = Some(sequence);
+                        s.rx_buffer.enqueue_slice(&[0; 24]);
+                        s.rx_buffer.dequeue_slice(&mut [0; 24]);
+                    }
+                    let repr = TcpRepr { seq_number: TcpSeqNumber(sequence.0.wrapping_add(displacement)),
+                        ack_number: Some(LOCAL_SEQ + 1), payload: &bytes, ..SEND_TEMPL };
+                    let ip = IpReprIpvX(IpvXRepr { src_addr: REMOTE_ADDR, dst_addr: LOCAL_ADDR,
+                        next_header: IpProtocol::Tcp, payload_len: repr.buffer_len(), hop_limit: 64 });
+                    let a = contiguous.socket.process(&mut contiguous.cx, &ip, &repr);
+                    let parts = [&bytes[..split], &[][..], &bytes[split..]];
+                    let meta = TcpRepr { payload: &[], ..repr };
+                    let b = scattered.socket.process_scattered(&mut scattered.cx, &ip, &meta, &parts).unwrap();
+                    assert_eq!(a, b);
+                    assert_eq!(contiguous.state, scattered.state);
+                    assert_eq!(contiguous.remote_seq_no, scattered.remote_seq_no);
+                    assert_eq!(contiguous.remote_last_ack, scattered.remote_last_ack);
+                    assert_eq!(contiguous.scaled_window(), scattered.scaled_window());
+                    assert_eq!(std::format!("{:?}", contiguous.assembler), std::format!("{:?}", scattered.assembler));
+                    if displacement > 0 && displacement < 32 {
+                        let gap = [0xd7; 32];
+                        let fill = TcpRepr { seq_number: sequence, ack_number: Some(LOCAL_SEQ + 1),
+                            payload: &gap[..displacement as usize], ..SEND_TEMPL };
+                        assert_eq!(send(&mut contiguous, Instant::from_millis(1), &fill),
+                            send(&mut scattered, Instant::from_millis(1), &fill));
+                    }
+                    let mut a = [0; 64]; let mut b = [0; 64];
+                    let received = contiguous.recv_slice(&mut a);
+                    assert_eq!(received, scattered.recv_slice(&mut b));
+                    assert_eq!(a, b);
+                    if (0..32).contains(&displacement) {
+                        assert_eq!(received, Ok(32));
+                        let gap = displacement as usize;
+                        assert!(a[..gap].iter().all(|v| *v == 0xd7));
+                        assert_eq!(&a[gap..32], &bytes[..32-gap]);
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "tcp-scatter-receive")]
+    #[test]
+    fn test_scattered_receive_rejects_ambiguous_or_unbounded_storage() {
+        let mut s = socket_established();
+        let before = (s.remote_seq_no, s.recv_queue(), s.state);
+        let meta = TcpRepr { seq_number: REMOTE_SEQ + 1, ..SEND_TEMPL };
+        assert!(s.socket.process_scattered(&mut s.cx, &SEND_IP_TEMPL,
+            &TcpRepr { payload: b"duplicate", ..meta }, &[b"data"]).is_err());
+        assert!(s.socket.process_scattered(&mut s.cx, &SEND_IP_TEMPL, &meta, &[&[][..]; crate::phy::TCP_RX_MAX_FRAGMENTS + 1]).is_err());
+        let large = vec![0; 65536];
+        assert!(s.socket.process_scattered(&mut s.cx, &SEND_IP_TEMPL, &meta, &[&large]).is_err());
+        assert_eq!(before, (s.remote_seq_no, s.recv_queue(), s.state));
+    }
+
+    #[cfg(feature = "tcp-buffer-exchange")]
+    #[test]
+    fn test_exchange_receive_buffer_wrap_and_reuse() {
+        let mut s = socket_established_with_buffer_sizes(64, 8);
+        let original = s.rx_buffer.get_unallocated(0, 1).as_ptr();
+        assert_eq!(s.rx_buffer.enqueue_slice(b"abcdef"), 6);
+        assert_eq!(s.recv_slice(&mut [0; 5]), Ok(5));
+        assert_eq!(s.rx_buffer.enqueue_slice(b"ghijkl"), 6);
+        let sequence = s.remote_seq_no;
+        let mut spare = SocketBuffer::new(vec![0; 8]);
+        let spare_ptr = spare.get_unallocated(0, 1).as_ptr();
+        let mut received = s.exchange_receive_buffer(spare, 7).unwrap();
+        assert_eq!(s.remote_seq_no, sequence + 7);
+        assert_eq!(s.rx_buffer.capacity(), 8);
+        assert_eq!(s.recv_queue(), 0);
+        assert_eq!(s.rx_buffer.get_unallocated(0, 1).as_ptr(), spare_ptr);
+        assert_eq!(received.get_allocated(0, 7).as_ptr(), original.wrapping_add(5));
+        let mut bytes = [0; 7];
+        assert_eq!(received.dequeue_slice(&mut bytes), 7);
+        assert_eq!(&bytes, b"fghijkl");
+        assert_eq!(s.rx_buffer.enqueue_slice(b"xy"), 2);
+        let mut next = s.exchange_receive_buffer(received, 2).unwrap();
+        assert_eq!(next.get_allocated(0, 2).as_ptr(), spare_ptr);
+        assert_eq!(next.dequeue_slice(&mut bytes), 2);
+        assert_eq!(&bytes[..2], b"xy");
+    }
+
+    #[cfg(feature = "tcp-buffer-exchange")]
+    #[test]
+    fn test_exchange_receive_buffer_rejections_are_atomic() {
+        for case in 0..5 {
+            let mut s = socket_established_with_buffer_sizes(64, 8);
+            assert_eq!(s.rx_buffer.enqueue_slice(b"abc"), 3);
+            let mut spare = SocketBuffer::new(vec![0; if case == 0 { 7 } else { 8 }]);
+            if case == 1 { spare.enqueue_slice(b"z"); }
+            if case == 4 { s.rx_buffer.clear(); }
+            let sequence = s.remote_seq_no;
+            let spare_len = spare.len();
+            let spare_ptr = spare.get_unallocated(0, 1).as_ptr();
+            let mut returned = s.exchange_receive_buffer(spare, if case == 2 { 2 } else if case == 3 { 0 } else { 8 }).unwrap_err();
+            assert_eq!(returned.len(), spare_len);
+            assert_eq!(returned.get_unallocated(0, 1).as_ptr(), spare_ptr);
+            assert_eq!(s.remote_seq_no, sequence);
+            assert_eq!(s.recv_queue(), if case == 4 { 0 } else { 3 });
+        }
+    }
+
+    #[cfg(feature = "tcp-buffer-exchange")]
+    #[test]
+    fn test_exchange_receive_buffer_preserves_out_of_order_bytes() {
+        let mut s = socket_established();
+        let repr = |seq, payload| TcpRepr {
+            seq_number: REMOTE_SEQ + seq,
+            ack_number: Some(LOCAL_SEQ + 1), payload, ..SEND_TEMPL
+        };
+        let _ = send(&mut s, Instant::from_millis(0), &repr(1, b"abc"));
+        let _ = send(&mut s, Instant::from_millis(1), &repr(7, b"ghi"));
+        assert!(!s.assembler.is_empty());
+        let sequence = s.remote_seq_no;
+        let spare = s.exchange_receive_buffer(SocketBuffer::new(vec![0; 64]), 64).unwrap_err();
+        assert_eq!(s.remote_seq_no, sequence);
+        assert_eq!(s.recv_slice(&mut [0; 3]), Ok(3));
+        let spare = s.exchange_receive_buffer(spare, 64).unwrap_err();
+        let _ = send(&mut s, Instant::from_millis(2), &repr(4, b"def"));
+        let mut received = s.exchange_receive_buffer(spare, 64).unwrap();
+        let mut bytes = [0; 6];
+        assert_eq!(received.dequeue_slice(&mut bytes), 6);
+        assert_eq!(&bytes, b"defghi");
+        assert!(s.assembler.is_empty());
+    }
+
+    #[cfg(feature = "tcp-buffer-exchange")]
+    #[test]
+    fn test_exchange_receive_buffer_fin_and_ack_match_recv() {
+        let mut exchanged = socket_established();
+        let mut copied = socket_established();
+        let repr = TcpRepr {
+            control: TcpControl::Fin, seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(LOCAL_SEQ + 1), payload: b"done", ..SEND_TEMPL
+        };
+        let _ = send(&mut exchanged, Instant::from_millis(0), &repr);
+        let _ = send(&mut copied, Instant::from_millis(0), &repr);
+        let mut received = exchanged.exchange_receive_buffer(SocketBuffer::new(vec![0; 64]), 4).unwrap();
+        let mut a = [0; 4];
+        let mut b = [0; 4];
+        assert_eq!(received.dequeue_slice(&mut a), 4);
+        assert_eq!(copied.recv_slice(&mut b), Ok(4));
+        assert_eq!(a, b);
+        assert_eq!(exchanged.remote_seq_no, copied.remote_seq_no);
+        assert_eq!(exchanged.scaled_window(), copied.scaled_window());
+        assert_eq!(exchanged.state(), copied.state());
+        assert_eq!(exchanged.recv_slice(&mut a), Err(RecvError::Finished));
+        recv(&mut exchanged, Instant::from_millis(10), |a| {
+            recv(&mut copied, Instant::from_millis(10), |b| assert_eq!(a, b));
+        });
+    }
+
+    #[cfg(feature = "tcp-align-empty-rx")]
+    #[test]
+    fn test_align_empty_receive_preserves_holes_and_matches_source() {
+        for prefix in 1..8 {
+            for shift in 0..8 {
+                for out_of_order in [false, true] {
+                    let mut s = socket_established_with_buffer_sizes(64, 32);
+                    let mut storage = [0; 32];
+                    storage[shift..shift + 15].copy_from_slice(b"abcdefghijklmno");
+                    let payload = &storage[shift..shift + 15];
+                    let repr = |seq, payload| TcpRepr {
+                        seq_number: REMOTE_SEQ + seq,
+                        ack_number: Some(LOCAL_SEQ + 1), payload, ..SEND_TEMPL
+                    };
+                    let _ = send(&mut s, Instant::from_millis(0), &repr(1, &b"1234567"[..prefix]));
+                    if out_of_order {
+                        let _ = send(&mut s, Instant::from_millis(1), &repr(1 + prefix + 3, &payload[3..8]));
+                    }
+                    let mut consumed = [0; 7];
+                    assert_eq!(s.recv_slice(&mut consumed[..prefix]), Ok(prefix));
+                    assert_eq!(&consumed[..prefix], &b"1234567"[..prefix]);
+                    let origin = s.rx_buffer.get_unallocated(0, 1).as_ptr();
+                    if out_of_order {
+                        assert!(!s.assembler.is_empty());
+                        let _ = send(&mut s, Instant::from_millis(2), &repr(1 + prefix + 8, &payload[8..]));
+                        let _ = send(&mut s, Instant::from_millis(3), &repr(1 + prefix, &payload[..3]));
+                    } else {
+                        let _ = send(&mut s, Instant::from_millis(1), &repr(1 + prefix, payload));
+                    }
+                    assert_eq!(s.recv_queue(), 15);
+                    s.recv(|bytes| {
+                        assert_eq!(bytes, payload);
+                        if out_of_order { assert_eq!(bytes.as_ptr(), origin); }
+                        else {
+                            let mask = core::mem::align_of::<usize>() - 1;
+                            assert_eq!(bytes.as_ptr() as usize & mask, payload.as_ptr() as usize & mask);
+                        }
+                        (15, ())
+                    }).unwrap();
+                    assert!(s.assembler.is_empty());
+                }
+            }
+        }
     }
 
     #[test]
@@ -9872,4 +10572,85 @@ mod test {
         recv_nothing!(s);
         assert_eq!(s.state, State::Closed);
     }
+    #[cfg(all(feature = "tcp-segmentation", not(feature = "proto-ipv6")))]
+    fn native_socket() -> TestSocket {
+        let mut s = socket_established_with_buffer_sizes(65536, 65536);
+        s.cx.test_enable_tcp_segmentation(32768);
+        s.set_congestion_control(CongestionControl::None);
+        s.remote_win_len = 65535;
+        s.remote_mss = 1460;
+        s
+    }
+
+    #[test]
+    #[cfg(all(feature = "tcp-segmentation", not(feature = "proto-ipv6")))]
+    fn native_segmentation_large_send_retry_and_retransmit() {
+        let mut s = native_socket();
+        let payload: Vec<u8> = (0..32714).map(|i| (i % 251) as u8).collect();
+        s.send_slice(&payload).unwrap();
+        let seq = s.remote_last_seq;
+        let rejected: Result<(), ()> = s.socket.dispatch(&mut s.cx, |_, _, (_, tcp)| {
+            assert_eq!(tcp.payload, payload); assert_eq!(tcp.seq_number, seq); Err(())
+        });
+        assert_eq!(rejected, Err(())); assert_eq!(s.remote_last_seq, seq);
+        recv(&mut s, Instant::from_millis(0), |r| {
+            let tcp = r.unwrap(); assert_eq!(tcp.payload, payload);
+            assert_eq!(tcp.control, TcpControl::Psh); assert_eq!(tcp.seq_number, seq);
+        });
+        assert_eq!(s.remote_last_seq, seq + payload.len());
+        recv(&mut s, Instant::from_millis(2000), |r| {
+            let tcp = r.unwrap(); assert_eq!(tcp.payload, payload);
+            assert_eq!(tcp.seq_number, seq);
+        });
+    }
+
+    #[test]
+    #[cfg(all(feature = "tcp-segmentation", feature = "socket-tcp-reno", not(feature = "proto-ipv6")))]
+    fn native_segmentation_respects_cwnd_and_receiver_window() {
+        let mut s = native_socket();
+        s.set_congestion_control(CongestionControl::Reno);
+        s.send_slice(&vec![0x5a; 8192]).unwrap();
+        let window = s.congestion_controller.inner().window();
+        recv(&mut s, Instant::ZERO, |r| assert_eq!(r.unwrap().payload.len(), window));
+        recv_nothing(&mut s, Instant::from_millis(1));
+        let mut s = native_socket(); s.remote_win_len = 900;
+        s.send_slice(&vec![0x5a; 8192]).unwrap();
+        recv(&mut s, Instant::ZERO, |r| assert_eq!(r.unwrap().payload.len(), 900));
+        recv_nothing(&mut s, Instant::from_millis(1));
+    }
+
+    #[test]
+    #[cfg(all(feature = "tcp-segmentation", not(feature = "proto-ipv6")))]
+    fn native_segmentation_falls_back_for_fin_and_small_peer_mss() {
+        let mut s = native_socket(); s.remote_mss = 63;
+        s.send_slice(&vec![0x5a; 8192]).unwrap();
+        recv(&mut s, Instant::ZERO, |r| assert_eq!(r.unwrap().payload.len(), 63));
+        let mut s = native_socket();
+        // Queued data followed by FIN retains the ordinary MSS path.
+        s.send_slice(&vec![0x5a; 8192]).unwrap();
+        s.close();
+        recv(&mut s, Instant::ZERO, |r| assert_eq!(r.unwrap().payload.len(), 1460));
+    }
+
+    #[test]
+    #[cfg(all(feature = "tcp-segmentation", not(feature = "proto-ipv6")))]
+    fn native_segmentation_partial_ack_retransmits_only_unacked_suffix() {
+        let mut s = native_socket();
+        let payload: Vec<u8> = (0..4097).map(|i| (i % 251) as u8).collect();
+        s.send_slice(&payload).unwrap();
+        recv(&mut s, Instant::ZERO, |r| assert_eq!(r.unwrap().payload.len(), 4097));
+        send!(s, time 5, TcpRepr {
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(LOCAL_SEQ + 1 + 1460),
+            window_len: 65535,
+            ..SEND_TEMPL
+        });
+        assert_eq!(s.send_queue(), 4097 - 1460);
+        recv(&mut s, Instant::from_millis(2000), |r| {
+            let tcp = r.unwrap();
+            assert_eq!(tcp.seq_number, LOCAL_SEQ + 1 + 1460);
+            assert_eq!(tcp.payload, &payload[1460..]);
+        });
+    }
+
 }

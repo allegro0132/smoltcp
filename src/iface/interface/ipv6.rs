@@ -222,7 +222,7 @@ impl InterfaceInner {
                 return None;
             }
 
-            if self
+            if !self.any_ip || self
                 .routes
                 .lookup(&IpAddress::Ipv6(ipv6_repr.dst_addr), self.now)
                 .is_none_or(|router_addr| !self.has_ip_addr(router_addr))
@@ -232,8 +232,6 @@ impl InterfaceInner {
                 return None;
             }
 
-            net_trace!("Rejecting IPv6 packet; no assigned address");
-            return None;
         }
 
         #[cfg(feature = "socket-raw")]
@@ -343,7 +341,9 @@ impl InterfaceInner {
 
             #[cfg(feature = "socket-tcp")]
             IpProtocol::Tcp => {
-                self.process_tcp(sockets, handled_by_raw_socket, ipv6_repr.into(), ip_payload)
+                self.process_tcp_payload(sockets, handled_by_raw_socket, ipv6_repr.into(), ip_payload,
+                    meta.rx_tcp_checksum_verified && ipv6_repr.next_header == IpProtocol::Tcp,
+                    #[cfg(feature = "tcp-gro-receive")] None)
             }
 
             #[cfg(feature = "socket-raw")]
@@ -459,7 +459,9 @@ impl InterfaceInner {
                 target_addr,
                 flags,
             } => {
-                let ip_addr = ip_repr.src_addr.into();
+                // RFC 4861 section 7.2.5 keys advertisements by the Target Address.
+                // The sender may use a different address assigned to its interface.
+                let ip_addr = target_addr.into();
                 if let Some(lladdr) = lladdr {
                     let lladdr = check!(lladdr.parse(self.caps.medium));
                     if !lladdr.is_unicast() || !target_addr.x_is_unicast() {

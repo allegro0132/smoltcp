@@ -650,7 +650,35 @@ impl Interface {
         };
 
         let rx_meta = rx_token.meta();
-        rx_token.consume(|frame| {
+        #[cfg(feature = "tcp-gro-receive")]
+        let checksum_caps = self.inner.caps.checksum.clone();
+        let consume = |#[cfg(feature = "tcp-gro-receive")] input: crate::phy::TcpGroRx<'_>,
+                       #[cfg(not(feature = "tcp-gro-receive"))] frame: &[u8]| {
+            #[cfg(feature = "tcp-gro-receive")]
+            let frame = match input {
+                crate::phy::TcpGroRx::Invalid => return PollIngressSingleResult::PacketProcessed,
+                crate::phy::TcpGroRx::Frame(frame) => frame,
+                crate::phy::TcpGroRx::Group(gro) => {
+                    if self.inner.caps.medium != Medium::Ethernet
+                        || !gro.satisfies_checksum_policy(&self.inner.caps.checksum) {
+                        return PollIngressSingleResult::PacketProcessed;
+                    }
+                    // Raw sockets require the complete packet bytes. Preserve their
+                    // normal filter/delivery path with a bounded materialization.
+                    #[cfg(feature = "socket-raw")]
+                    let materialized = gro.materialize();
+                    #[cfg(feature = "socket-raw")]
+                    let packet = self.inner.process_ethernet(sockets, rx_meta, &materialized, &mut self.fragments);
+                    #[cfg(not(feature = "socket-raw"))]
+                    let packet = self.inner.process_ethernet_payload(sockets, rx_meta, gro.first_frame(), &mut self.fragments, Some(&gro));
+                    if let Some(packet) = packet {
+                        if let Err(err) = self.inner.dispatch(tx_token, packet, &mut self.fragmenter) {
+                            net_debug!("Failed to send GRO response: {:?}", err);
+                        }
+                    }
+                    return PollIngressSingleResult::SocketStateChanged;
+                }
+            };
             if frame.is_empty() {
                 return PollIngressSingleResult::PacketProcessed;
             }
@@ -706,7 +734,11 @@ impl Interface {
             // We should return `PacketProcessed` for these to save the user from
             // doing useless socket polls.
             PollIngressSingleResult::SocketStateChanged
-        })
+        };
+        #[cfg(feature = "tcp-gro-receive")]
+        { rx_token.consume_gro_checked(&checksum_caps, consume) }
+        #[cfg(not(feature = "tcp-gro-receive"))]
+        { rx_token.consume(consume) }
     }
 
     fn socket_egress(
@@ -783,7 +815,18 @@ impl Interface {
                 }
                 #[cfg(feature = "socket-tcp")]
                 Socket::Tcp(socket) => {
+                    #[cfg(feature = "tcp-segmentation")]
+                    let remote_mss = socket.segmentation_mss();
                     socket.dispatch(&mut self.inner, |inner, meta, (ip, tcp)| {
+                        #[allow(unused_mut)]
+                        let mut meta = meta;
+                        #[cfg(feature = "tcp-segmentation")]
+                        if inner.tcp_segmented_len().is_some()
+                            && matches!(ip, IpRepr::Ipv4(_))
+                            && tcp.header_len() == 20
+                            && tcp.payload.len() > remote_mss.min(inner.ip_mtu() - 40) {
+                            meta.tcp_segment_size = Some(remote_mss.min(inner.ip_mtu() - 40) as u16);
+                        }
                         respond(inner, meta, Packet::new(ip, IpPayload::Tcp(tcp)))
                     })
                 }
@@ -857,6 +900,20 @@ impl InterfaceInner {
     #[allow(unused)] // unused depending on which sockets are enabled
     pub(crate) fn ip_mtu(&self) -> usize {
         self.caps.ip_mtu()
+    }
+
+    #[cfg(all(test, feature = "tcp-segmentation"))]
+    pub(crate) fn test_enable_tcp_segmentation(&mut self, max: usize) {
+        self.caps.medium = Medium::Ethernet;
+        self.caps.max_transmission_unit = 1514;
+        self.caps.tcp_max_segmented_len = Some(max);
+    }
+
+    #[cfg(feature = "tcp-segmentation")]
+    pub(crate) fn tcp_segmented_len(&self) -> Option<usize> {
+        if self.caps.medium != Medium::Ethernet { return None; }
+        self.caps.tcp_max_segmented_len.filter(|n| *n > self.caps.max_transmission_unit)
+            .map(|n| n.min(32768))
     }
 
     #[allow(unused)] // unused depending on which sockets are enabled, and in tests
@@ -1289,6 +1346,24 @@ impl InterfaceInner {
         };
 
         let total_ip_len = ip_repr.buffer_len();
+        // Oversized emission is permitted only for an explicit supported TCP
+        // data request. UDP, control packets and ordinary MTU checks are unchanged.
+        #[cfg(feature = "tcp-segmentation")]
+        if let Some(mss) = meta.tcp_segment_size {
+            let valid = matches!(packet.payload(), IpPayload::Tcp(tcp)
+                if tcp.header_len() == 20 && tcp.ack_number.is_some()
+                && matches!(tcp.control, crate::wire::TcpControl::None | crate::wire::TcpControl::Psh)
+                && !tcp.payload.is_empty());
+            assert!(matches!(ip_repr, IpRepr::Ipv4(_)) && valid);
+            assert!(mss >= 64 && mss as usize <= self.caps.ip_mtu() - 40);
+            assert!(self.tcp_segmented_len().is_some_and(|max| total_len <= max));
+            tx_token.set_meta(meta);
+            tx_token.consume(total_len, |buffer| {
+                emit_ethernet(&ip_repr, buffer);
+                emit_ip(&ip_repr, &mut buffer[14..]);
+            });
+            return Ok(());
+        }
 
         match &mut ip_repr {
             #[cfg(feature = "proto-ipv4")]
@@ -1406,10 +1481,14 @@ impl InterfaceInner {
             #[cfg(feature = "proto-ipv6")]
             IpRepr::Ipv6(_) => {
                 // Check if we need to fragment it.
-                if total_ip_len > self.caps.ip_mtu() {
+                let oversized = total_ip_len > self.caps.ip_mtu();
+                #[cfg(feature = "segmentation-offload")]
+                let oversized = oversized && meta.segmentation_offload_size.is_none();
+                if oversized {
                     net_debug!("IPv6 fragmentation support is unimplemented. Dropping.");
                     Ok(())
                 } else {
+                    tx_token.set_meta(meta);
                     tx_token.consume(total_len, |mut tx_buffer| {
                         #[cfg(feature = "medium-ethernet")]
                         if matches!(self.caps.medium, Medium::Ethernet) {

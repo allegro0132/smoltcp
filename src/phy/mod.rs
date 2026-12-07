@@ -168,6 +168,14 @@ pub const IPV4_FRAGMENT_PAYLOAD_ALIGNMENT: usize = 8;
 #[derive(Debug, PartialEq, Eq, Hash, Clone, Copy, Default)]
 #[non_exhaustive]
 pub struct PacketMeta {
+    /// RX-only proof from the device for this complete, unmodified TCP packet.
+    /// It never disables IPv4 header validation or validation of other packets.
+    /// Devices must not assert this for fragments or unsupported encapsulation.
+    pub rx_tcp_checksum_verified: bool,
+    /// Logical IPv4/TCP data request. The device must segment before transmission,
+    /// preserving TCP sequence/PSH and generating each segment's checksums.
+    #[cfg(feature = "tcp-segmentation")]
+    pub tcp_segment_size: Option<u16>,
     #[cfg(feature = "packetmeta-id")]
     pub id: u32,
 
@@ -276,6 +284,11 @@ pub struct SegmentationCapabilities {
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 #[non_exhaustive]
 pub struct DeviceCapabilities {
+    /// Maximum logical Ethernet/IPv4/TCP request length, including headers.
+    /// None disables large sends. This never changes the advertised wire MTU.
+    /// The device must support lossless hardware or software segmentation.
+    #[cfg(feature = "tcp-segmentation")]
+    pub tcp_max_segmented_len: Option<usize>,
     /// Medium of the device.
     ///
     /// This indicates what kind of packet the sent/received bytes are, and determines
@@ -422,6 +435,17 @@ pub trait Device {
     fn capabilities(&self) -> DeviceCapabilities;
 }
 
+/// Shared bound for borrowed TCP receive fragments and GRO construction.
+#[cfg(all(feature = "tcp-scatter-receive", feature = "tcp-gro-wide"))]
+pub const TCP_RX_MAX_FRAGMENTS: usize = 32;
+#[cfg(all(feature = "tcp-scatter-receive", not(feature = "tcp-gro-wide")))]
+pub const TCP_RX_MAX_FRAGMENTS: usize = 16;
+
+#[cfg(feature = "tcp-gro-receive")]
+mod tcp_gro;
+#[cfg(feature = "tcp-gro-receive")]
+pub use tcp_gro::{TCP_GRO_MAX_BYTES, TCP_GRO_MAX_SEGMENTS, TcpGro, TcpGroBuilder, TcpGroReject, TcpGroRx};
+
 /// A token to receive a single network packet.
 pub trait RxToken {
     /// Consumes the token to receive a single network packet.
@@ -431,6 +455,33 @@ pub trait RxToken {
     fn consume<R, F>(self, f: F) -> R
     where
         F: FnOnce(&[u8]) -> R;
+
+    /// Consume one frame or a bounded IPv4/TCP GRO group. Every frame remains
+    /// borrowed until the callback returns. The interface validates the whole
+    /// group before socket mutation; unsupported groups are discarded. Devices
+    /// should submit non-coalescible traffic as ordinary single-frame tokens.
+    #[cfg(feature = "tcp-gro-receive")]
+    fn consume_gro<R, F>(self, f: F) -> R
+    where Self: Sized, F: FnOnce(&[&[u8]]) -> R {
+        self.consume(|frame| f(&[frame]))
+    }
+
+    /// Consume an immutable checked aggregate without parsing its members
+    /// again. Devices may override this when a `TcpGroBuilder` already checked
+    /// them while choosing the group. The interface still checks that the
+    /// group's checksum policy covers `caps`, then applies address admission.
+    /// The default validates groups supplied by `consume_gro` as before.
+    #[cfg(feature = "tcp-gro-receive")]
+    fn consume_gro_checked<R, F>(self, caps: &ChecksumCapabilities, f: F) -> R
+    where Self: Sized, F: FnOnce(TcpGroRx<'_>) -> R {
+        self.consume_gro(|frames| match frames {
+            [frame] => f(TcpGroRx::Frame(frame)),
+            _ => match TcpGro::new(frames, caps) {
+                Some(group) => f(TcpGroRx::Group(group)),
+                None => f(TcpGroRx::Invalid),
+            },
+        })
+    }
 
     /// The Packet ID associated with the frame received by this [`RxToken`]
     fn meta(&self) -> PacketMeta {
